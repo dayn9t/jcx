@@ -146,3 +146,54 @@ def test_load_cfg_file_missing(tmp_path: Path) -> None:
     result = load_cfg_file(tmp_path / "nope.json5", Cfg)
     assert result.is_err()
     assert isinstance(result.unwrap_err(), FileNotFoundError)
+
+
+# ---- load_layered_cfg_located: same semantics + reports the hit file ----
+# (avs 接线面：树内相对引用 resolve_rel_paths 以**命中层目录**为基准，
+# 分层模式必须知道配置来自哪一层——2026-11-12 iap avs 批)
+
+
+def test_located_first_layer_hit_reports_node_file(tmp_path: Path) -> None:
+    from jcx.svc.config import load_layered_cfg_located
+
+    node = tmp_path / "node"
+    default = tmp_path / "default"
+    write(node / "svc.json5", "{host: '127.0.0.1', port: 9001}")
+    write(default / "svc.json5", "{host: '0.0.0.0', port: 8001}")
+    cfg, hit = load_layered_cfg_located(Cfg, "svc", [node, default]).unwrap()
+    assert cfg.port == 9001
+    assert hit == node / "svc.json5"
+
+
+def test_located_fall_through_reports_default_file(tmp_path: Path) -> None:
+    from jcx.svc.config import load_layered_cfg_located
+
+    node = tmp_path / "node"
+    node.mkdir()
+    default = tmp_path / "default"
+    write(default / "svc.yaml", "host: 127.0.0.1\nport: 8001\n")
+    cfg, hit = load_layered_cfg_located(Cfg, "svc", [node, default]).unwrap()
+    assert cfg.port == 8001
+    assert hit == default / "svc.yaml"
+
+
+def test_located_suffix_order_json5_first(tmp_path: Path) -> None:
+    from jcx.svc.config import load_layered_cfg_located
+
+    layer = tmp_path / "a"
+    write(layer / "svc.yaml", "host: h\nport: 2\n")
+    write(layer / "svc.json5", "{host: 'h', port: 1}")
+    _, hit = load_layered_cfg_located(Cfg, "svc", [layer]).unwrap()
+    assert hit == layer / "svc.json5"
+
+
+def test_located_corrupt_still_fails_loud(tmp_path: Path) -> None:
+    from jcx.svc.config import load_layered_cfg_located
+
+    node = tmp_path / "node"
+    default = tmp_path / "default"
+    write(node / "svc.json5", "{host: 'h', port: ")  # corrupt override
+    write(default / "svc.json5", "{host: 'ok', port: 8001}")
+    result = load_layered_cfg_located(Cfg, "svc", [node, default])
+    assert result.is_err()
+    assert not isinstance(result.unwrap_err(), FileNotFoundError)

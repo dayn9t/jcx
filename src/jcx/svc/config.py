@@ -70,6 +70,38 @@ def load_cfg_file[C: BaseModel](file: StrPath, model_type: type[C]) -> Result[C,
     return Ok(cfg)
 
 
+def load_layered_cfg_located[C: BaseModel](
+    model_type: type[C],
+    name: str,
+    layers: Sequence[StrPath],
+) -> Result[tuple[C, Path], Exception]:
+    """Load config ``name`` from the first layer that holds it, reporting the hit file.
+
+    Same search semantics as :func:`load_layered_cfg` (first holder wins,
+    missing falls through, corrupt fails loud naming the file, all-missing
+    lists every searched candidate) — plus the located variant returns the
+    **hit file path** alongside the model, so in-file relative references can
+    resolve against the layer the config actually came from (e.g. avs
+    ``resolve_rel_paths`` with the winning layer's directory as base).
+
+    Returns:
+        ``Ok`` with ``(model, hit_file)``. Errors identical in shape to
+        :func:`load_layered_cfg`.
+    """
+    if not layers:
+        return Err(ValueError("no config layers configured"))
+    candidates = [Path(layer) / f"{name}{ext}" for layer in layers for ext in CFG_SUFFIXES]
+    for f in candidates:
+        result = load_cfg_file(f, model_type)
+        if result.is_ok():
+            return result.map(lambda cfg: (cfg, f))
+        # Missing is the only legal fall-through; anything else fails loud.
+        if not isinstance(result.unwrap_err(), FileNotFoundError):
+            return result  # type: ignore[return-value]  # Err[C-variant] is Err[tuple]-compatible
+    searched = ", ".join(str(c) for c in candidates)
+    return Err(FileNotFoundError(f"cfg '{name}' not found in any layer; searched: {searched}"))
+
+
 def load_layered_cfg[C: BaseModel](
     model_type: type[C],
     name: str,
@@ -90,15 +122,5 @@ def load_layered_cfg[C: BaseModel](
         lists all searched paths); any other ``Err`` names the corrupt file
         and aborts the search — never falls through past an existing file.
     """
-    if not layers:
-        return Err(ValueError("no config layers configured"))
-    candidates = [Path(layer) / f"{name}{ext}" for layer in layers for ext in CFG_SUFFIXES]
-    for f in candidates:
-        result = load_cfg_file(f, model_type)
-        if result.is_ok():
-            return result
-        # Missing is the only legal fall-through; anything else fails loud.
-        if not isinstance(result.unwrap_err(), FileNotFoundError):
-            return result
-    searched = ", ".join(str(c) for c in candidates)
-    return Err(FileNotFoundError(f"cfg '{name}' not found in any layer; searched: {searched}"))
+    located = load_layered_cfg_located(model_type, name, layers)
+    return located.map(lambda pair: pair[0])
