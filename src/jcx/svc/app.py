@@ -7,6 +7,9 @@ The reusable template a deployed service wraps around its typed config:
 - ``GET /healthz`` — liveness, always 200;
 - ``GET /readyz`` — readiness: 200 when the ``ready`` predicate holds (or when
   none is given), 503 otherwise;
+- ``GET /metrics`` — optional (``metrics=MetricRegistry()`` injection, same
+  optional-injection shape as ``ready``): Prometheus text exposition 0.0.4
+  from the shared-component registry (W1 2026-11-12); ``None`` = not mounted.
 - optional ``lifespan`` passthrough for startup/shutdown resource ownership.
 
 Capability endpoints are added by the caller on the returned app — this shell
@@ -21,8 +24,10 @@ from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 
 from fastapi import FastAPI
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel
+
+from jcx.svc.metrics import MetricRegistry
 
 # NOTE: ``from __future__ import annotations`` is deliberately omitted (same
 # reason as the downstream original): FastAPI reads handler annotations at
@@ -38,6 +43,7 @@ def build_app[C: BaseModel](
     version: str = "0.1.0",
     ready: Callable[[], bool] | None = None,
     lifespan: LifespanFactory | None = None,
+    metrics: MetricRegistry | None = None,
 ) -> FastAPI:
     """Assemble a microservice app around a typed config instance.
 
@@ -63,5 +69,14 @@ def build_app[C: BaseModel](
         if ready is not None and not ready():
             return JSONResponse(status_code=503, content={"status": "not ready"})
         return JSONResponse(status_code=200, content={"status": "ready"})
+
+    if metrics is not None:
+        app.state.metrics = metrics
+
+        @app.get("/metrics", response_class=PlainTextResponse)
+        def metrics_endpoint() -> PlainTextResponse:
+            return PlainTextResponse(
+                content=metrics.render(), media_type="text/plain; version=0.0.4"
+            )
 
     return app

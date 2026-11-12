@@ -94,7 +94,8 @@ def load_layered_cfg_located[C: BaseModel](
     for f in candidates:
         result = load_cfg_file(f, model_type)
         if result.is_ok():
-            return result.map(lambda cfg: (cfg, f))
+            cfg = result.unwrap()
+            return Ok((cfg, f))  # 直接构造（非 lambda 捕获——loop var 绑定坑 B023 根治）
         # Missing is the only legal fall-through; anything else fails loud.
         if not isinstance(result.unwrap_err(), FileNotFoundError):
             return result  # type: ignore[return-value]  # Err[C-variant] is Err[tuple]-compatible
