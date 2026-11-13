@@ -12,7 +12,8 @@ monitoring-design.md §7）：指标面=**共享件埋入**——独立 exporter
   未知名 fail-loud 拒绝，不静默忽略）；
 - 线程安全（``threading.Lock``——FastAPI threadpool 并发上报安全）；
 - Prometheus text exposition format 0.0.4 渲染（HELP/TYPE 注释行、序列按
-  名排序稳定输出）。
+  名排序稳定输出；label 输出=字母序——与 rs 侧 prometheus 编码器同形，
+  W1 词汇契约双侧对账以此兑现字节对齐）。
 
 重复注册同名同形 series 返回同一实例（模块级单注册表语义由调用方持有
 ``MetricRegistry`` 实例保证——一个服务一个 registry，经 ``build_app`` 注入）。
@@ -21,7 +22,7 @@ monitoring-design.md §7）：指标面=**共享件埋入**——独立 exporter
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 # ---- 渲染辅助（浮点格式：整数省小数、余数保精度——Prometheus 惯例） ----
@@ -35,6 +36,14 @@ def _fmt_bucket_le(v: float) -> str:
     # 桶界 le 按声明字面渲染（5.0 保持 "5.0"——Prometheus 惯例，异于序列值
     # 的整数省小数形）；+Inf 恒字面。
     return "+Inf" if v == float("inf") else str(v)
+
+
+def _label_dims(pairs: Sequence[tuple[str, object]]) -> str:
+    # label 输出序=字母序（rs 侧 prometheus 编码器同为字母序——W1 契约
+    # 「label 集合非序」，双侧字节对齐即以此形兑现；声明序只管 key 定位）。
+    if not pairs:
+        return ""
+    return ",".join(f'{k}="{v}"' for k, v in sorted(pairs))
 
 
 class _Labeled[SeriesT]:
@@ -52,7 +61,9 @@ class _Labeled[SeriesT]:
     def _key(self, kw: dict[str, float | str | bool]) -> tuple[float | str | bool, ...]:
         unknown = set(kw) - set(self._names)
         if unknown:
-            raise ValueError(f"label mismatch: unknown labels {sorted(unknown)}, declared {self._names}")
+            raise ValueError(
+                f"label mismatch: unknown labels {sorted(unknown)}, declared {self._names}"
+            )
         missing = set(self._names) - set(kw)
         if missing:
             raise ValueError(f"label mismatch: missing labels {sorted(missing)}")
@@ -131,19 +142,14 @@ class _GaugeSeries:
         return self._v
 
 
-class Histogram:
-    """分桶直方图（单系列——histogram 按 Prometheus 惯例不带高基数 label 于
-    本通用层；桶界调用方给定，``+Inf`` 恒自动附加）。桶嵌套累计（le=桶含
-    全部更小观测）——p99 由采集端自此计算。"""
+class _HistogramSeries:
+    """单直方图系列（桶界含恒附加 ``+Inf``；观测记入首满足桶）。"""
 
     __slots__ = ("_lock", "_bounds", "_counts", "_sum", "_n")
 
-    def __init__(self, buckets: tuple[float, ...]) -> None:
-        bounds = sorted(buckets)
-        if not bounds:
-            raise ValueError("histogram needs at least one finite bucket")
-        self._bounds = tuple(bounds) + (float("inf"),)
-        self._counts = [0] * len(self._bounds)
+    def __init__(self, bounds: tuple[float, ...]) -> None:
+        self._bounds = bounds
+        self._counts = [0] * len(bounds)
         self._sum = 0.0
         self._n = 0
         self._lock = threading.Lock()
@@ -167,6 +173,35 @@ class Histogram:
                 run += c
                 out.append((b, run))
             return out, self._sum, self._n
+
+
+class Histogram(_Labeled["_HistogramSeries"]):
+    """分桶直方图（桶界调用方给定，``+Inf`` 恒自动附加；桶嵌套累计（le=桶含
+    全部更小观测）——p99 由采集端自此计算）。
+
+    label 维度同 Counter/Gauge（W1 批⑥a 扩展——词汇契约的 duration 族带
+    (service,route) labels；旧单系列用法=``labels=()`` 缺省，行为零变化）。
+    声明了 label 维度的族禁止无名直记（``observe`` 走默认系列即 fail-loud，
+    同 ``Counter.inc`` 语义）。"""
+
+    def __init__(self, buckets: tuple[float, ...], labels: tuple[str, ...] = ()) -> None:
+        super().__init__(labels)
+        bounds = sorted(buckets)
+        if not bounds:
+            raise ValueError("histogram needs at least one finite bucket")
+        self._bounds = tuple(bounds) + (float("inf"),)
+
+    def observe(self, v: float) -> None:
+        self.labels().observe(v)
+
+    def labels(self, **kw: float | str | bool) -> _HistogramSeries:
+        key = self._key(kw)
+        with self._lock:
+            s = self._series.get(key)
+            if s is None:
+                s = _HistogramSeries(self._bounds)
+                self._series[key] = s
+            return s
 
 
 class MetricRegistry:
@@ -194,11 +229,16 @@ class MetricRegistry:
             return self._gauges[name]
 
     def histogram(
-        self, name: str, *, buckets: tuple[float, ...], help: str = ""
+        self,
+        name: str,
+        *,
+        buckets: tuple[float, ...],
+        help: str = "",
+        labels: tuple[str, ...] = (),
     ) -> Histogram:
         with self._lock:
             if name not in self._histograms:
-                self._histograms[name] = Histogram(buckets)
+                self._histograms[name] = Histogram(buckets, labels)
                 self._help[name] = help
             return self._histograms[name]
 
@@ -219,11 +259,7 @@ class MetricRegistry:
                 lines.extend(self._labeled_lines(name, g, lambda s: _fmt(s.value())))
             elif name in self._histograms:
                 lines.append(f"# TYPE {name} histogram")
-                bounds, total, n = self._histograms[name].snapshot()
-                for le, cnt in bounds:
-                    lines.append(f'{name}_bucket{{le="{_fmt_bucket_le(le)}"}} {cnt}')
-                lines.append(f"{name}_sum {_fmt(total)}")
-                lines.append(f"{name}_count {n}")
+                lines.extend(self._histogram_lines(name, self._histograms[name]))
         return "\n".join(lines) + "\n" if lines else ""
 
     @staticmethod
@@ -235,6 +271,22 @@ class MetricRegistry:
             return out
         for key in sorted(metric._series, key=repr):
             s = metric._series[key]
-            dims = ",".join(f'{n}="{v}"' for n, v in zip(metric._names, key, strict=True))
+            dims = _label_dims(list(zip(metric._names, key, strict=True)))
             out.append(f"{name}{{{dims}}} {val(s)}")
+        return out
+
+    @staticmethod
+    def _histogram_lines(name: str, metric: Histogram) -> list[str]:
+        out: list[str] = []
+        for key in sorted(metric._series, key=repr):
+            s = metric._series[key]
+            base = list(zip(metric._names, key, strict=True))
+            bounds, total, n = s.snapshot()
+            for le, cnt in bounds:
+                dims = _label_dims([*base, ("le", _fmt_bucket_le(le))])
+                out.append(f"{name}_bucket{{{dims}}} {cnt}")
+            plain = _label_dims(base)
+            suffix = f"{{{plain}}}" if plain else ""
+            out.append(f"{name}_sum{suffix} {_fmt(total)}")
+            out.append(f"{name}_count{suffix} {n}")
         return out

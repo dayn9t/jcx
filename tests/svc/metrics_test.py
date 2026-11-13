@@ -55,9 +55,7 @@ def test_gauge_sets_and_renders() -> None:
 
 def test_histogram_buckets_nested_cumulative() -> None:
     reg = MetricRegistry()
-    h = reg.histogram(
-        "jcx_test_latency_seconds", buckets=(0.1, 0.5, 1.0, 5.0), help="latency"
-    )
+    h = reg.histogram("jcx_test_latency_seconds", buckets=(0.1, 0.5, 1.0, 5.0), help="latency")
     for v in (0.05, 0.3, 0.4, 0.9, 4.0, 30.0):
         h.observe(v)
     text = reg.render()
@@ -69,6 +67,72 @@ def test_histogram_buckets_nested_cumulative() -> None:
     # _sum=总和（0.05+0.3+0.4+0.9+4.0+30.0=35.65）
     assert "jcx_test_latency_seconds_sum 35.65" in reg.render()
     assert "# TYPE jcx_test_latency_seconds histogram" in text
+
+
+# ---- histogram label 维度（W1 批⑥a 机制层扩展——仿 Counter/Gauge _Labeled 形） ----
+
+
+def test_labeled_histogram_renders_per_series_buckets_and_sum() -> None:
+    reg = MetricRegistry()
+    h = reg.histogram(
+        "jcx_test_http_seconds",
+        buckets=(0.1, 0.5, 1.0),
+        help="latency",
+        labels=("service", "route"),
+    )
+    ha = h.labels(service="s", route="/a")
+    hb = h.labels(service="s", route="/b")
+    ha.observe(0.05)
+    ha.observe(0.3)
+    hb.observe(0.9)
+    text = reg.render()
+    assert "# HELP jcx_test_http_seconds latency" in text
+    assert "# TYPE jcx_test_http_seconds histogram" in text
+    # le 桶 × label 组合；嵌套累计（le=0.5 含 ≤0.1 观测=2）；空桶也出册
+    assert 'jcx_test_http_seconds_bucket{le="0.1",route="/a",service="s"} 1' in text
+    assert 'jcx_test_http_seconds_bucket{le="0.5",route="/a",service="s"} 2' in text
+    assert 'jcx_test_http_seconds_bucket{le="+Inf",route="/a",service="s"} 2' in text
+    assert 'jcx_test_http_seconds_bucket{le="0.5",route="/b",service="s"} 0' in text
+    assert 'jcx_test_http_seconds_bucket{le="1.0",route="/b",service="s"} 1' in text
+    # _sum/_count 同带 label 维度（字母序渲染——le < route < service，异于声明序）
+    assert 'jcx_test_http_seconds_sum{route="/a",service="s"} 0.35' in text
+    assert 'jcx_test_http_seconds_count{route="/a",service="s"} 2' in text
+    # _fmt_bucket_le 不回归：1.0 按字面渲染（非整数省小数形）
+    assert 'le="1.0"' in text
+
+
+def test_labeled_histogram_duplicate_label_lookup_same_series() -> None:
+    reg = MetricRegistry()
+    h = reg.histogram("jcx_test_dim_seconds", buckets=(1.0,), labels=("route",))
+    assert h.labels(route="/x") is h.labels(route="/x")
+    assert reg.histogram("jcx_test_dim_seconds", buckets=(1.0,)) is h  # 重复注册复用
+
+
+def test_labeled_histogram_label_shape_mismatch_rejected() -> None:
+    import pytest
+
+    reg = MetricRegistry()
+    h = reg.histogram("jcx_test_bad_seconds", buckets=(1.0,), labels=("route",))
+    with pytest.raises(ValueError, match="label"):
+        h.labels(instance="/x")  # 未知 label 名 → fail-loud
+    with pytest.raises(ValueError, match="label"):
+        h.observe(0.5)  # 声明了 label 维度的族禁止无名直记（同 Counter.inc 语义）
+
+
+def test_concurrent_labeled_histogram_observes() -> None:
+    reg = MetricRegistry()
+    h = reg.histogram("jcx_test_par_seconds", buckets=(1000.0,), labels=("worker",))
+
+    def worker(i: int) -> None:
+        s = h.labels(worker=str(i % 2))
+        for _ in range(250):
+            s.observe(1.0)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(worker, range(8)))
+    text = reg.render()
+    assert 'jcx_test_par_seconds_count{worker="0"} 1000' in text
+    assert 'jcx_test_par_seconds_count{worker="1"} 1000' in text
 
 
 def test_render_orders_metrics_by_name() -> None:

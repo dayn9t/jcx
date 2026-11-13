@@ -10,6 +10,10 @@ The reusable template a deployed service wraps around its typed config:
 - ``GET /metrics`` — optional (``metrics=MetricRegistry()`` injection, same
   optional-injection shape as ``ready``): Prometheus text exposition 0.0.4
   from the shared-component registry (W1 2026-11-12); ``None`` = not mounted.
+  Passing ``metrics=HttpMetrics(service)`` instead mounts the W1 fleet-vocab
+  kit in one line: the endpoint *plus* a per-request observation middleware
+  (``howell_http_requests_total`` + duration histogram, route-template
+  labels; see :mod:`jcx.svc.http_metrics`).
 - optional ``lifespan`` passthrough for startup/shutdown resource ownership.
 
 Capability endpoints are added by the caller on the returned app — this shell
@@ -27,6 +31,7 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel
 
+from jcx.svc.http_metrics import HttpMetrics
 from jcx.svc.metrics import MetricRegistry
 
 # NOTE: ``from __future__ import annotations`` is deliberately omitted (same
@@ -43,7 +48,7 @@ def build_app[C: BaseModel](
     version: str = "0.1.0",
     ready: Callable[[], bool] | None = None,
     lifespan: LifespanFactory | None = None,
-    metrics: MetricRegistry | None = None,
+    metrics: MetricRegistry | HttpMetrics | None = None,
 ) -> FastAPI:
     """Assemble a microservice app around a typed config instance.
 
@@ -53,6 +58,9 @@ def build_app[C: BaseModel](
         version: service version (OpenAPI).
         ready: readiness predicate; ``None`` means always ready.
         lifespan: startup/shutdown resource ownership (FastAPI semantics).
+        metrics: plain ``MetricRegistry`` (endpoint only) or ``HttpMetrics``
+            (endpoint + W1 fleet-vocab observation middleware); ``None`` =
+            not mounted.
 
     Returns:
         The assembled app; callers add their capability endpoints on it.
@@ -71,12 +79,18 @@ def build_app[C: BaseModel](
         return JSONResponse(status_code=200, content={"status": "ready"})
 
     if metrics is not None:
-        app.state.metrics = metrics
+        if isinstance(metrics, HttpMetrics):
+            # W1 词汇 kit：端点 + 逐请求观测 middleware 一行双挂载
+            metrics.install(app)
+            registry = metrics.registry
+        else:
+            registry = metrics
+        app.state.metrics = registry
 
         @app.get("/metrics", response_class=PlainTextResponse)
         def metrics_endpoint() -> PlainTextResponse:
             return PlainTextResponse(
-                content=metrics.render(), media_type="text/plain; version=0.0.4"
+                content=registry.render(), media_type="text/plain; version=0.0.4"
             )
 
     return app
